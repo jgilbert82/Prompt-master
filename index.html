@@ -165,7 +165,7 @@ select:focus, textarea:focus { outline: none; border-color: var(--text-mid); }
 textarea { min-height: 108px; padding: 10px 12px; line-height: 1.6; resize: vertical; }
 
 /* Action row */
-.action-row { display: flex; align-items: center; gap: 12px; margin-bottom: 2rem; }
+.action-row { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; margin-bottom: 2rem; }
 .btn-main {
   padding: 10px 22px;
   border-radius: 8px;
@@ -189,6 +189,46 @@ textarea { min-height: 108px; padding: 10px 12px; line-height: 1.6; resize: vert
   align-items: center;
   gap: 7px;
 }
+
+/* Clarify toggle */
+.toggle {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  font-size: 13px;
+  color: var(--text-mid);
+  cursor: pointer;
+  user-select: none;
+  margin-left: auto;
+}
+.toggle input { accent-color: var(--accent); width: 14px; height: 14px; cursor: pointer; }
+
+/* Clarifying questions */
+.questions {
+  display: none;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px 18px;
+  margin-bottom: 2rem;
+}
+.questions.visible { display: block; }
+.questions-intro { font-size: 13px; color: var(--text-mid); margin-bottom: 14px; line-height: 1.5; }
+.question { margin-bottom: 14px; }
+.question label { display: block; font-size: 14px; color: var(--text); margin-bottom: 6px; line-height: 1.45; }
+.question textarea { min-height: 56px; font-size: 13px; }
+.questions-actions { display: flex; align-items: center; gap: 12px; }
+.link-btn {
+  background: none;
+  border: none;
+  font-family: var(--sans);
+  font-size: 13px;
+  color: var(--text-mid);
+  cursor: pointer;
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+.link-btn:hover { color: var(--text); }
 
 /* Spinner */
 .spinner {
@@ -428,6 +468,20 @@ textarea { min-height: 108px; padding: 10px 12px; line-height: 1.6; resize: vert
   <div class="action-row">
     <button class="btn-main" id="generateBtn" onclick="generatePrompt()">Engineer this prompt &rarr;</button>
     <span class="status" id="statusHint"></span>
+    <label class="toggle" title="Claude asks a few short questions before writing the prompt, so it doesn't have to guess">
+      <input type="checkbox" id="clarifyToggle" checked>
+      Ask me questions first
+    </label>
+  </div>
+
+  <div class="questions" id="questionsSection">
+    <div class="questions-intro">A few quick questions so the prompt fits what you actually need. Answer what you can; leave the rest blank.</div>
+    <div id="questionsList"></div>
+    <div class="questions-actions">
+      <button class="btn-main" id="answerBtn" onclick="submitAnswers()">Write the prompt &rarr;</button>
+      <button class="link-btn" onclick="skipQuestions()">Skip and write it now</button>
+      <span class="status" id="answerHint"></span>
+    </div>
   </div>
 
   <div class="error" id="errorBox"></div>
@@ -554,6 +608,7 @@ async function migrateLocal() {
 document.querySelectorAll('.chip').forEach(chip => {
   chip.addEventListener('click', () => {
     document.getElementById('taskInput').value = chip.dataset.idea;
+    hideQuestions();
     const sel = document.getElementById('toolSelect');
     for (let o of sel.options) {
       if (o.value === chip.dataset.tool) { sel.value = chip.dataset.tool; break; }
@@ -561,113 +616,137 @@ document.querySelectorAll('.chip').forEach(chip => {
   });
 });
 
+/* The system prompt, model and token limit live in the Cloudflare Worker.
+   The page only sends what you typed; the Worker builds the Claude request. */
+
+const CLARIFY_KEY = 'pm_clarify';
+let pending = null;   // { task, tool, goal, questions } while waiting for answers
+
+const clarifyToggle = document.getElementById('clarifyToggle');
+clarifyToggle.checked = localStorage.getItem(CLARIFY_KEY) !== 'off';
+clarifyToggle.addEventListener('change', () => {
+  localStorage.setItem(CLARIFY_KEY, clarifyToggle.checked ? 'on' : 'off');
+});
+
+document.getElementById('taskInput').addEventListener('keydown', e => {
+  if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) generatePrompt();
+});
+
+async function callEngineer(payload) {
+  const res = await fetch(WORKER + '/engineer', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', 'x-app-password': appPassword },
+    body: JSON.stringify(payload)
+  });
+  if (res.status === 401) throw new Error('Session expired — reload and re-enter your passphrase.');
+  if (res.status === 404) throw new Error('The Worker hasn\'t been updated yet — deploy the new worker.js to Cloudflare.');
+  const data = await res.json().catch(() => ({}));
+  if (!res.ok) throw new Error(data?.error?.message || `Server error ${res.status}`);
+  return data;
+}
+
+function hideQuestions() {
+  pending = null;
+  document.getElementById('questionsSection').classList.remove('visible');
+  document.getElementById('questionsList').innerHTML = '';
+}
+
+function showError(msg) {
+  const errorBox = document.getElementById('errorBox');
+  errorBox.textContent = msg || 'Something went wrong. Please try again.';
+  errorBox.classList.add('visible');
+}
+
+function setBusy(busy, hintId, label) {
+  document.getElementById('generateBtn').disabled = busy;
+  document.getElementById('answerBtn').disabled = busy;
+  document.getElementById(hintId).innerHTML = busy ? `<div class="spinner"></div> ${label}` : '';
+}
+
 async function generatePrompt() {
   const task = document.getElementById('taskInput').value.trim();
   const tool = document.getElementById('toolSelect').value;
   const goal = document.getElementById('goalSelect').value;
-  const btn = document.getElementById('generateBtn');
-  const hint = document.getElementById('statusHint');
-  const errorBox = document.getElementById('errorBox');
-  const outputSection = document.getElementById('outputSection');
-  const divider = document.getElementById('divider');
-
   if (!task) { document.getElementById('taskInput').focus(); return; }
 
-  btn.disabled = true;
-  hint.innerHTML = '<div class="spinner"></div> Engineering…';
-  errorBox.classList.remove('visible');
-  outputSection.classList.remove('visible');
-  divider.style.display = 'none';
-
-  const systemPrompt = `You are a prompt engineer. You take the user's rough idea, identify the target AI tool, and output a single production-ready prompt — optimised for that specific tool, with zero wasted tokens.
-
-Hard rules:
-- NEVER embed fabrication-prone techniques: Mixture of Experts, Tree of Thought, Graph of Thought, Universal Self-Consistency, or prompt chaining as a layered technique
-- NEVER add Chain of Thought instructions to reasoning-native models (o1, o3, DeepSeek-R1, Qwen3 thinking mode)
-- NEVER pad output with explanations the user did not request
-- NEVER name the framework you are using
-
-Tool-specific guidance:
-- Claude (claude.ai / API): Use XML tags for complex prompts. Be explicit and specific. Provide context and reasoning WHY. Do not over-constrain.
-- ChatGPT / GPT-4o: Strong role assignment in system prompt. Numbered instructions. Crisp numeric constraints. Add "Skip preamble. No caveats. Answer directly." Always set a length cap.
-- o1 / o3 (reasoning models): SHORT clean instructions ONLY. State what you want, not how to think. No CoT, no XML structure. Under 200 words.
-- Gemini 2.x: Add citation grounding. Use explicit format locks.
-- Cursor / GitHub Copilot (IDE AI): Always specify exact file and function scope. Add "Only make changes directly requested."
-- Midjourney: [Subject], [Environment], [Lighting], [Style], [Camera]. Add --ar and --v 6.1. No verbs.
-- DALL·E 3: Sentence-based visual description. Style declaration. Lighting, palette, mood. Under 400 chars.
-- Stable Diffusion / Flux: Noun phrases comma-separated. Positive + negative prompt blocks. Quality boosters at end.
-- Runway / Sora (video AI): Camera movement + subject + duration + mood + cut style.
-- ElevenLabs (voice AI): Emotion + pacing + emphasis markers. Specify voice profile.
-- Ollama (local model): Include system prompt in output. Short simple prompts. Temperature recommendation.
-- Qwen2.5 / Qwen3: System message + user message format. Explicit output format.
-- Llama / Mistral (open weight): Shorter prompts. Simple flat structure. Explicit role in system prompt.
-
-For copywriting/content prompts include fillable placeholders: [TONE], [AUDIENCE], [BRAND VOICE], [PRODUCT NAME] where relevant.
-
-Output EXACTLY this JSON structure, nothing else:
-{
-  "prompt": "the full engineered prompt ready to paste",
-  "target": "exact tool name",
-  "strategy": "one sentence: what was optimised and why",
-  "setup": "short plain-english setup note if genuinely needed, otherwise empty string"
-}`;
+  const clarify = clarifyToggle.checked;
+  hideQuestions();
+  document.getElementById('errorBox').classList.remove('visible');
+  document.getElementById('outputSection').classList.remove('visible');
+  document.getElementById('divider').style.display = 'none';
+  setBusy(true, 'statusHint', clarify ? 'Reading your task…' : 'Engineering…');
 
   try {
-    const res = await fetch(WORKER, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'x-app-password': appPassword
-      },
-      body: JSON.stringify({
-        model: 'claude-sonnet-5',
-        max_tokens: 3000,
-        system: systemPrompt,
-        messages: [{ role: 'user', content: `Target tool: ${tool}\nOutput goal: ${goal}\nTask description: ${task}\n\nEngineer an optimised prompt for this tool. Output only the JSON.` }]
-      })
-    });
-
-    if (res.status === 401) throw new Error('Session expired — reload and re-enter your passphrase.');
-    if (!res.ok) {
-      const err = await res.json().catch(() => ({}));
-      throw new Error(err?.error?.message || `API error ${res.status}`);
+    const data = await callEngineer({ task, tool, goal, clarify });
+    if (data.type === 'questions' && Array.isArray(data.questions) && data.questions.length) {
+      showQuestions({ task, tool, goal, questions: data.questions });
+    } else {
+      showResult(data, { task, tool, goal });
     }
-
-    const data = await res.json();
-    const raw = data.content?.filter(b => b.type === 'text').map(b => b.text || '').join('') || '';
-    const start = raw.indexOf('{');
-    const end = raw.lastIndexOf('}');
-    if (start === -1 || end === -1) throw new Error('Could not parse response — try again.');
-
-    let parsed;
-    try { parsed = JSON.parse(raw.slice(start, end + 1)); }
-    catch { throw new Error('Could not parse response — try again.'); }
-
-    document.getElementById('promptBox').textContent = parsed.prompt || '';
-    document.getElementById('toolTag').textContent = parsed.target || tool;
-    document.getElementById('strategyNote').textContent = parsed.strategy || '—';
-    document.getElementById('setupNote').textContent = parsed.setup || 'No setup needed — paste and go.';
-
-    currentResult = {
-      prompt: parsed.prompt || '',
-      target: parsed.target || tool,
-      strategy: parsed.strategy || '',
-      setup: parsed.setup || '',
-      task, tool, goal
-    };
-    document.getElementById('saveBtn').textContent = 'Save';
-
-    divider.style.display = 'block';
-    outputSection.classList.add('visible');
-    hint.innerHTML = '';
-
   } catch (err) {
-    errorBox.textContent = err.message || 'Something went wrong. Please try again.';
-    errorBox.classList.add('visible');
-    hint.innerHTML = '';
+    showError(err.message);
   }
+  setBusy(false, 'statusHint');
+}
 
-  btn.disabled = false;
+function showQuestions(p) {
+  pending = p;
+  document.getElementById('questionsList').innerHTML = p.questions.map((q, i) => `
+    <div class="question">
+      <label for="answer${i}">${escapeHtml(q)}</label>
+      <textarea id="answer${i}" rows="2"></textarea>
+    </div>
+  `).join('');
+  document.getElementById('questionsSection').classList.add('visible');
+  const first = document.getElementById('answer0');
+  if (first) first.focus();
+  document.querySelectorAll('#questionsList textarea').forEach(t => {
+    t.addEventListener('keydown', e => {
+      if (e.key === 'Enter' && (e.ctrlKey || e.metaKey)) submitAnswers();
+    });
+  });
+}
+
+function skipQuestions() { submitAnswers(true); }
+
+async function submitAnswers(skip = false) {
+  if (!pending) return;
+  const { task, tool, goal, questions } = pending;
+  const answers = skip ? [] : questions
+    .map((q, i) => ({ question: q, answer: document.getElementById('answer' + i).value.trim() }))
+    .filter(x => x.answer);
+
+  document.getElementById('errorBox').classList.remove('visible');
+  setBusy(true, 'answerHint', 'Engineering…');
+
+  try {
+    const data = await callEngineer({ task, tool, goal, clarify: false, answers });
+    hideQuestions();
+    showResult(data, { task, tool, goal, answers });
+  } catch (err) {
+    showError(err.message);
+  }
+  setBusy(false, 'answerHint');
+}
+
+function showResult(parsed, input) {
+  document.getElementById('promptBox').textContent = parsed.prompt || '';
+  document.getElementById('toolTag').textContent = parsed.target || input.tool;
+  document.getElementById('strategyNote').textContent = parsed.strategy || '—';
+  document.getElementById('setupNote').textContent = parsed.setup || 'No setup needed — paste and go.';
+
+  currentResult = {
+    prompt: parsed.prompt || '',
+    target: parsed.target || input.tool,
+    strategy: parsed.strategy || '',
+    setup: parsed.setup || '',
+    task: input.task, tool: input.tool, goal: input.goal
+  };
+  if (input.answers && input.answers.length) currentResult.answers = input.answers;
+  document.getElementById('saveBtn').textContent = 'Save';
+
+  document.getElementById('divider').style.display = 'block';
+  document.getElementById('outputSection').classList.add('visible');
 }
 
 function copyPrompt() {
@@ -755,6 +834,7 @@ function loadSaved(id) {
   document.getElementById('divider').style.display = 'block';
   document.getElementById('outputSection').classList.add('visible');
   document.getElementById('errorBox').classList.remove('visible');
+  hideQuestions();
   document.getElementById('outputSection').scrollIntoView({ behavior: 'smooth', block: 'center' });
 }
 
